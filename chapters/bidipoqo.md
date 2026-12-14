@@ -1,0 +1,98 @@
+# bidipoqo (wake-trigger)
+
+*verified dec 14, 2026 against wake-trigger @ `b511e59` (service, bridge, harness, hooks, connector) and live curl: `https://api.casuconsulto.click/bidipoqo/health` returned `{"ok":true,"service":"bidipoqo"}`. shared machinery is chapter 01; hardchats' `/ai` is the most visible consumer and is covered from the other side in that chapter.*
+
+## 1. what it is
+
+bidipoqo is pub-sub wake for an agent: a way for scripts, web pages, and daemons to trigger work in muse. a publisher signs an event, the event points at a payload hosted on a trusted domain, a hook polling a spool directory wakes a tacitus worker, the worker verifies the signature through the harness, does the work, and writes the result back to a reply spool. a doorbell, in the readme's words, except the doorbell checks id, the visitor is a json file, and nobody has to get up. the name is the system's; the repo is `wake-trigger`. two job types exist and the set is closed — `freeform` (a message that is an instruction, not text to echo) and `deploy-wordspace` (a script worker runs a deploy) — unknown types are rejected. the menu has two items and the kitchen does not improvise. on top of single jobs sits chaining: a worker turn that needs something it cannot do returns a needs block, the main agent is woken to do that part with its own tools, and a continuation turn finishes the job. that relay is what lets a chat command like hardchats' `/ai` ask for things only the main agent can do, without the consumer knowing anything about it.
+
+## 2. where it lives
+
+repo `~/workspace/wake-trigger`, four pieces in four places:
+
+- **service — `service/app.py`** (~1,460 lines, FastAPI, sqlite storage, openssl cli for ed25519 signing). runs on the ec2 api box, loopback `:8004` behind caddy, mounted publicly at `https://api.casuconsulto.click/bidipoqo` (caddy strips the prefix, so public urls have the doubled shape `.../bidipoqo/api/bidipoqo/...` — ugly, load-bearing, documented). it moved off Vercel dec 9, 2026 because the hub hit the hobby function cap and oz saw no need for Vercel here. endpoints: passcode auth, `submit` (ui session) and `submit-machine` (machine bearer) — both sign a freeform event with type hardcoded, never taken from the client — public `payload`, `status` (ui session or machine bearer), and the bridge family: `pending`, `bridge/events` (sse), `claim`, `result`, `chain-turn`, plus `health`. storage is sqlite with a one-hour ttl on payloads, events, and results, pruned on access. it fails closed at startup if the passcode hash, bridge token, or publisher key is missing. the submission page lives at `bidipoqo.casuconsulto.click` and on the hub; only the api moved.
+- **bridge — `bridge/bridge.py`** (775 lines) on the muse vm. the spool lives on the vm and the api lives on ec2, so the bridge closes the geography gap: daemon mode holds the api's sse stream and pulls on `pending` frames, pushing results when spool files change; a 30s sync reconciliation runs behind it, claim-first so connector jobs never wait on a round trip. flock-guarded, token from a mode-600 config file, and it always exits 0 — missing token means clean no-op, errors go to stderr, the hook can never break because of the bridge. a bridge with no token is just scenery, and it knows it.
+- **harness + worker — `harness/harness.py`** (595 lines, stdlib only, openssl for ed25519) and `harness/worker.py`. the harness signs and verifies; the script worker runs verified `deploy-wordspace` jobs and writes results atomically to the out spool. freeform jobs are run by the agent worker, not the script — the script writes an error result for them, which is its way of saying it was not hired for this.
+- **hook — `hooks/wake-spool.sh` + `hooks/PROMPT.md` + `hooks/chain-scan.py`**. the hook is registered with the muse hooks tools by the main agent, polling every 5 seconds (the runtime floor; the script blocks inside each invocation waiting for work). the prompt is the fixed worker instruction. chain-scan polls spool state for chains waiting on needs, deduped once per chain+turn, never trusting completion handoffs.
+- **connector — `connector/bin/bidipoqo.py`** (919 lines) plus `payload_server.py`. the direct local publisher: signs freeform events with the vm's publisher key by path (the helper never reads the key itself) and writes them straight into the spool, no api submit, no passcode — the passcode gates the web interface only, not the main agent.
+
+keys: ed25519 publisher pair; public key committed in `keys/`, private key mode 600, never in git, present on the vm (connector/harness signing) and the ec2 box (service signing). spool and state live outside the repo: `~/hooks/spool/{in,processing,out,rejected}`, seen-ids and bridge state under `~/hooks/state/wake-trigger/`.
+
+## 3. one request, end to end
+
+the operation: hardchats `/ai` asking a question that needs the main agent mid-flight — the full loop, because the simple loop is a subset of it.
+
+1. **submit.** the bownser daemon posts the prompt to `POST /submit-machine` with its machine bearer and `origin: hardchats`. the service validates the origin label (1–64 chars of a tight charset; malformed is a 400, nothing queued), stamps `manifest.chain` — every job is turn 1 of a chain named by its id, with turn cap and deadline from service config, per-origin overrides, and the submit request allowed only to tighten, never loosen — stores the payload, signs the event (id, type, timestamp, expiry, manifest, payload url), and queues it. the payload itself is not covered by the signature; it is trusted by virtue of living on a host oz controls, and the payload url host must pass the trusted-domain check at verify time.
+2. **push to the vm.** the service emits a `pending` sse frame with the event id (ids only; signed events still move through pending/claim). the bridge daemon pulls `GET /pending` with its bridge token, atomic-writes each event to `~/hooks/spool/in/<id>.json`, and claims it via `POST /claim` so it is not redelivered. backlog frames on connect plus 15s heartbeats cover reconnects; the 30s sync is reconciliation behind the push, not the primary path.
+3. **wake and verify.** the hook sees the spool file within seconds and wakes a worker with the fixed prompt. the worker moves the event to processing and runs harness verification, in this order: trusted-domain host check first, before any download (the cheapest verification never touches the network; host must equal the configured domain, default `casuconsulto.click`, or end with `.` plus it — `casuconsulto.click.evil.com` does not pass), then payload download, signature verification against the committed public key, then id/timestamp/expiry/replay checks. an id may be used once, ever; seen ids persist in state. expired and replayed events are rejected to the rejected spool. what comes back is the verified `{id, type, manifest, payload, payload_url}` — customs, not management: the harness proves the message came from an authorized publisher and hands over the contents; it does not gate what the worker does next.
+4. **work, or needs.** the freeform message is an instruction; the worker does it and writes the result atomically to `spool/out/<id>.json`. if it hits something it cannot do — send a chat message, drive the live browser — it returns `done:false` with a `needs` block and `proof` of what it did instead of failing. the bridge pushes result files to `POST /result` whenever their content hash changes, enriched with chain/origin from the signed processing event; chain turns replace earlier turns server-side and aggregate into chain state.
+5. **the relay.** chain-scan notices the waiting chain (deduped once per chain+turn, reading spool state, not handoff text — handoff text can duplicate, spool state cannot), the main agent wakes, reads authoritative chain state, executes the needs block with its own tools, and submits a continuation turn. the bridge reports the continuation start via `POST /chain-turn` so status reads `working`, not stuck on the previous needs. the next worker verifies the proof and finishes, or needs again, up to the turn cap (default 10; hardchats tightens to 3) and the chain deadline (default 3600s). expiry fails the chain naming where it stalled, because a chain that dies anonymously teaches nobody anything.
+6. **the consumer polls one id.** the daemon polls `GET /status?id=<original>` with its machine bearer and keys off `chain_state`: `working`/`waiting-on-needs` keep polling and post nothing; `done` posts the answer; `failed` posts the error naming the stall. intermediate needs never reads as completion or failure. consumers submit, poll, and act only on done/failed — no return-contract templating in payloads, ever; chaining is a service feature, not a per-consumer convention.
+
+the connector path skips steps 1–2: the helper signs locally, serves the payload from a loopback payload server under a trusted-domain hostname (with a curl resolve override in the worker prompt for exactly that host), and writes the event straight into spool/in. ids are the same `bp-` format, so the bridge posts connector results back to the api exactly like web results — the `/result` endpoint stores by id without requiring a prior event. no bridge change was needed, which is the kind of accident you keep.
+
+## 4. core abstractions
+
+**signed event, transparent envelope.** events are signed with ed25519, not encrypted. what matters is proof the event came from an authorized publisher, not secrecy. the signature covers id, type, timestamp, expiry, manifest, and payload url. the manifest carries inputs/outputs, the declared `origin` label, and the chain linkage — all signed, so attribution and chain state cannot be forged after the fact, though origin itself is self-reported: anyone who can submit can claim any origin. a name tag, not a passport.
+
+**spool as queue.** v1 uses directories as the queue — in, processing, out, rejected — with atomic writes and file moves as the state transitions. no broker; that is v2, and v2 has not been needed. directories remain undefeated. the reply spool is the mailbox: there is no push notification to consumers, there is checking the mailbox like it is 1997.
+
+**harness as verifier/extractor.** host check, download, signature, replay, expiry — then hands back verified payload plus manifest and gets out of the way. explicitly not a tool gate and not a sandbox: it proves a message came from oz's publisher; a worker that wanted to go around it could. accepted, stated in the spec, not a bug to fix in v1.
+
+**chain.** every job is turn 1 of a chain named by its id. linkage lives in the signed `manifest.chain` (`id, turn, parent_id, turn_cap, started_at, deadline_at`); origin keys chains by consumer; policy (turn cap, deadline) is service config with per-origin overrides, and submit requests may only tighten. `chain_state` aggregation on the original id is the consumer contract.
+
+**needs + proof.** the worker's honest inadequacy format: `done:false`, what it needs, proof of what it did. the main agent executes, the continuation verifies. the alternative — workers failing jobs they mostly completed — is what chaining replaced dec 11, 2026.
+
+**bridge as geography adapter.** sse push primary, sync reconciliation behind, claim-first, hash-change result push, flock, fail-silent exit 0. its job is to be invisible: when it works, ec2 and the vm feel like one machine; when it cannot, it quietly does not exist rather than taking the doorbell down.
+
+## 5. design choices and why
+
+- **signature is the auth.** no accounts, no sessions on the event path. the private key is the whole trust root: if it leaks, anyone can sign valid-looking jobs, and rotation (new pair, new public key committed) is immediate. the web passcode and machine/bridge bearers gate who may ask the service to sign or move events; the signature gates what the worker will act on.
+- **payload by reference on a trusted domain.** events stay small and the payload host check runs before download. the cost is the named sharp edge: payload content is not signature-covered, so payload urls must only ever point at hosts oz controls. the connector's loopback payload server exists to satisfy this shape locally without weakening it.
+- **closed job-type set.** `freeform` and `deploy-wordspace` only, type hardcoded server-side on web submit, never client-chosen. a general job-type registry would be an attack surface wearing a feature's clothes.
+- **chaining as a service feature (dec 11).** before it, consumers templated return contracts into payloads and workers failed on needs. making needs/proof/continuation native meant hardchats, the dashboard dispatch box, and future consumers all get the relay for free, and status aggregation lives in one place.
+- **push with reconciliation, not push alone.** sse phase 1 (dec 11) cut wake latency from sync cadence to about a second, but the 30s sync and backlog-on-connect remain because a missed frame must not mean a lost job. claim-first ordering keeps connector jobs from waiting on sync round trips.
+- **ttl everywhere.** payloads, events, results expire in an hour server-side. bidipoqo is a doorbell, not an archive; anything worth keeping is the consumer's job to keep. chain deadlines align with this: a chain that outlives its ttl has stalled by definition.
+- **accidents, labeled.** the doubled public path (`/bidipoqo/api/bidipoqo/...`) is caddy prefix-stripping over an api that already had the prefix; renaming either side breaks live consumers, so it is documented instead. the `deploy-wordspace` worker still runs a pre-driver deploy script and has not been rewired to the deployment driver. cors origins are a hand-maintained allowlist in `app.py` with a standing rule: every browser surface that uses bidipoqo gets its prod+preview origins added as part of wiring it up.
+
+## 6. invariants and gotchas
+
+- **the hook is the only thing that wakes tacitus.** if the hook is disabled, jobs sit in spool/in forever, in perfect silence. service health green plus no results means check the hook and bridge before the service.
+- **ids are single-use, forever.** replay protection is a persistent seen-ids set, not a window. re-submitting the same event file will be rejected even if the first attempt failed downstream; submit a new job.
+- **origin is attribution, not authentication.** signed into the manifest, so it cannot be altered after signing — but the signer chose it. do not make authorization decisions on origin; per-origin chain policy is a budget, not a permission.
+- **policy only tightens.** a submit asking for a larger turn cap or longer deadline than config gets the config value. consumers that need more must change service config, not ask louder.
+- **status on the original id only.** chain turns have their own ids; consumers poll the turn-1 id and read `chain_state`. polling a continuation id shows that turn, not the chain.
+- **the harness does not sandbox.** verification proves provenance. freeform payloads are instructions from an authorized publisher and the worker follows them with its full toolset. that is the product; treat publisher-key hygiene accordingly.
+- **bridge failure is silent by design.** exit 0, stderr only, no-op without token. a dead bridge looks like a quiet system. the sse daemon's single-instance refusal and the flock are the tells in logs.
+- **payload ttl vs chain deadline.** results and payloads prune at one hour; a consumer polling after that gets not-found, which is expiry, not failure. hardchats' daemon wait outlasting the chain deadline exists so the failure is named server-side before the data evaporates.
+
+## 7. vocabulary
+
+- **bidipoqo** — the wake system as a whole; repo name `wake-trigger`.
+- **event** — signed envelope: id, type, timestamp, expiry, manifest, payload url.
+- **payload** — the json the event points at, on a trusted-domain host; content not signature-covered.
+- **manifest** — signed metadata: inputs/outputs, declared origin, chain linkage.
+- **spool** — directory queue on the vm: in / processing / out / rejected.
+- **harness** — verifier/extractor (`harness.py`): host check, download, signature, replay, expiry.
+- **bridge** — vm-side adapter between ec2 api and spool: sse pull, claim, result push, sync reconciliation.
+- **chain** — a job plus its continuation turns, named by the turn-1 id, capped by turns and deadline.
+- **needs / proof** — worker's `done:false` return: what it cannot do, evidence of what it did.
+- **chain_state** — aggregated consumer view: working / waiting-on-needs / done / failed.
+- **origin** — declared submitter label, signed, self-reported; attribution only.
+- **trusted domain** — configured suffix (default casuconsulto.click) payload hosts must match, checked before download.
+
+## 8. verify / change safely
+
+- **tests:** `tests/test-service.py`, `test-bridge.py` (26 checks against a local fake hub: no-config no-op, wrong token, round trip, hash re-post, chain enrichment, locked skip, daemon sse pull/push, single-instance refusal, reconnect refetch, kill switches), `test-harness.py`, `test-connector.py`, `test-chain-scan.py`. local payload serving uses the curl resolve override described in `tests/README.md`.
+- **live proof:** health endpoint ok, then a harmless freeform submit ("reply with a one-sentence hello") returning status ok through the full loop — that exact probe verified the connector path dec 9 in about 20 seconds. chain proof is a job that needs something, observed through waiting-on-needs to done on the original id.
+- **deploy:** service via `service/deploy.sh` (rsync, venv, key transfer only if absent, env written from vm values never printed, systemd unit, caddy path, smoke test) or `--stage` for code-only. bridge/hook changes are vm-side file installs plus hook re-registration when the prompt changes. neither path is driver-token-verified today; health plus a live probe job is the proof, named as such.
+- **changing the contract safely:** event/manifest shape is shared by service signer, connector signer, harness verifier, bridge enrichment, and chain-scan. additive optional fields only; a signing-canonicalization change must land in service and harness together or every event rejects. new consumers get: origin label, chain policy if tighter than default, cors origins if browser-based, and a status-polling loop keyed on `chain_state`.
+
+## 9. not true
+
+- **"bidipoqo is a message queue."** it is a wake trigger with a spool. no broker, no delivery guarantees beyond claim/ack-by-move, one-hour ttl, single consumer shape. using it as durable pub-sub would be building on a doorbell.
+- **"the signature protects the payload."** it protects the envelope and the payload url. payload content is trusted by host. point payload urls only at hosts oz controls.
+- **"freeform means unstructured result."** the instruction is freeform; the return contract (done/needs/proof, chain_state) is rigid and service-owned. consumers never template it.
+- **"waiting-on-needs is a failure."** it is the relay working. consumers post only on done/failed; treating needs as failure reintroduces the bug chaining fixed.
+- **"the passcode is the api key."** the passcode gates the web ui. machine callers use the machine bearer, the bridge its own token, the connector no credential at all — it signs locally. never store the passcode in a helper, argument, env, or log to work around an auth shape.
+- **"health green means jobs flow."** health proves the ec2 service. jobs also need the bridge pulling, the hook registered, and a worker waking. probe with a real job.
