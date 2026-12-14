@@ -660,3 +660,90 @@ those are worktrees of player, not projects.
 - **"preview 404 means preview is down."** no. 404 is content truth
   and passes through. transport failure is what triggers
   fail-open to prod — silently, unless you read the headers.
+
+## 13. dec 14, 2026 update — what changed since this map was verified
+
+this section supersedes counts and claims above where they conflict.
+verified dec 14, 2026 by the chapter writers against code + live
+curls; each system named here has its own chapter with stamps.
+
+- **registry grew 34 → 51 manifests** (deploy-budget registry.json
+  on disk; working tree carried another chat's onboarding edits at
+  verification, so 51 is disk truth, labeled as such in the
+  deploy-budget chapter). new since §9: blog + blog-api(+preview),
+  agent-onboarding, hardchats, registry(+preview), tasks(+preview),
+  discourse(+preview), ransom-preview, player-api(+preview),
+  roland-rack, preview-host, tacitus. preview/api variants are
+  separate manifests for the same code, so 51 manifests ≠ 51
+  properties. ssr-projects.json grew 22 → 29 slugs.
+- **agent-onboarding is live and flipped to prod** (dec 14):
+  agent.casuconsulto.click/WELCOME.md (+ byte-identical .txt twin,
+  served text/plain because a foreign fetcher rejected
+  text/markdown) is the paste-into-any-ai front door: generated
+  welcome + tier-reduced map + state snapshot + knowledge packs,
+  classifier-gated exports (public/operator/private tiers),
+  append-only proposal inbox, authority manifest + grants/audit
+  logs, and mechanical enforcement at the propose and driver doors
+  (non-operator preview deploys need a scoped grant; prod refuses
+  non-operators always). chapter: agent-onboarding.md.
+- **blog exists**: blog.casuconsulto.click + api, draft gate,
+  generated daily post ~05:00 america/chicago, lessons loop feeding
+  the daily, static fallback variant maintained locally. canonical
+  was serving preview by switch at verification. chapter: blog.md.
+- **discord is a property now**: casu-discord-admin go service
+  (141 tools via casu-mcp's discord module, hash-chained audit,
+  structure-apply dry-run/idempotent/never-deletes) administering a
+  casuconsulto.click server with gigglebitch as one section; mu
+  gained /ransom. chapter: discord-admin.md.
+- **hardchats has its own subdomain + the go bouncer is live**:
+  hardchats.casuconsulto.click (hub /hardchats 307s there), daemon
+  ported to go, ansi viewer + shadow model, /ai chaining into
+  bidipoqo. chapter: hardchats-bownser.md.
+- **laplaya has a desktop daemon**: go daemon (mp3-only) + c# wpf
+  bar + bubbletea tui, json-lines local protocol on
+  127.0.0.1:47831; the earlier go-gui and powershell generations
+  are retired in-tree. chapter: laplaya-daemon.md.
+- **themes: 24, material, animated**. catalogue is 24 themes with
+  material tokens (not palette swaps), living-background texture
+  kind, and per-theme animation slots (ambient/enter/hover/press/
+  focus/open-close/select-toggle) across the catalogue; reduced
+  motion kills all of it. §6's "14 themes" is stale. chapter:
+  themes.md.
+- **hub renders at runtime from the registry** (api/hub-runtime.js:
+  registry → last-good → bundled snapshot → static, never blank);
+  canonical was serving preview by switch, 37 projects + 40 github
+  rows live vs 36/36 on disk. chapter: projects-hub.md.
+- **middleware pattern is the default for new projects** (dec 13):
+  canonical subdomain fronted by a vercel project whose middleware
+  asks the ssr/budget layer for mode per request; new projects
+  deploy prod+preview and the switch defaults to preview (dev)
+  until oz flips it. user-facing wording is dev/development, pill
+  reads "(under development)", fixed bottom-right (supersedes
+  §4.4's bottom-left), `?env=dev|development` aliases accepted.
+  flipping a switch to prod is oz's decision, never tacitus's.
+- **static fallback rule** (dec 13): every project that can have a
+  meaningful static variant maintains a local one — same renderer,
+  standalone, stamped, bannered — explicitly not deployed.
+- **calendar is canonical for events** (dec 13): dated/timed
+  commitments live as google calendar events; tasks link both ways
+  (tasks-api calendar_event_id/calendar_html_link/starts_at/due_at;
+  event extendedProperties + description footer). dashboard
+  calendar pull code exists but agenda oauth provisioning was
+  incomplete at verification (googleProvisioned: false) — see
+  dashboard.md / agenda-digest.md.
+- **tacitus corner exists** (tacitus.casuconsulto.click, registry
+  slug tacitus, one-renderer/two-outputs build, lessons.json);
+  canonical curl from the vm returned empty reply twice at
+  verification while preview origin served 200 — unverified from
+  vm, not declared down. chapter: tacitus-corner.md.
+- **known-red / debt found while verifying chapters** (details in
+  chapters): tasks-api seed_if_empty column/tuple mismatch at head;
+  themes test suite 2 errors (test table lags animation migration);
+  dashboard node tests 31/32; daily live code ahead of repo
+  (untracked files); baph vercel.app 404 and retention-pond-page
+  live with no source home — registry debt, both named in
+  spec-stage.md.
+- **chapter status**: layer 2 is written — 37 chapter files
+  covering every registry property (some combined) plus
+  load-bearing non-registry systems; layer 3 mechanism index is
+  02-mechanism-index.md, generated from chapter vocabulary sections.
